@@ -1,0 +1,120 @@
+services:
+  # MLflow Tracking Server
+  mlflow:
+    image: ghcr.io/mlflow/mlflow
+    container_name: mlflow-server
+    ports:
+      - "5000:5000"
+    volumes:
+      - mlflow_data:/mlflow
+    command: >
+      mlflow server  --host 0.0.0.0  --port 5000 --backend-store-uri sqlite:///mlflow/mlflow.db  --artifacts-destination /mlflow/artifacts --serve-artifacts --allowed-hosts "*"
+    healthcheck:
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # FastAPI Prediction Service
+  api:
+    build: .
+    container_name: churn-prediction-api
+    ports:
+      - "8000:8000"
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    volumes:
+      - ./src:/app/src
+      - ./feature_repo:/app/feature_repo
+      - predictions_data:/data/predictions
+    environment:
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+      - FEAST_REPO_PATH=/app/feature_repo
+      - PREDICTIONS_PATH=/data/predictions
+      - MODEL_NAME=churn_classifier
+      - MODEL_STAGE=Production
+      - LOG_LEVEL=INFO
+    command: uvicorn src.api.main:app --host 0.0.0.0 --port 8000 --reload
+    healthcheck:
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  # Training Container (on-demand)
+  trainer:
+    build: .
+    container_name: churn-trainer
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    volumes:
+      - ./src:/app/src
+      - ./feature_repo:/app/feature_repo
+      - mlflow_data:/mlflow
+    environment:
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+      - FEAST_REPO_PATH=/app/feature_repo
+      - MODEL_NAME=churn_classifier
+      - N_ESTIMATORS=100
+      - MAX_DEPTH=10
+    command: python -m src.training.train
+    profiles:
+      - training
+
+  # Evidently UI Dashboard
+  evidently-ui:
+    build: .
+    container_name: evidently-ui
+    ports:
+      - "8080:8080"
+    volumes:
+      - evidently_data:/app/evidently_workspace
+      - predictions_data:/data/predictions:ro
+      - ./reports:/app/reports
+    environment:
+      - EVIDENTLY_WORKSPACE=/app/evidently_workspace
+    command: evidently ui --host 0.0.0.0 --port 8080 --workspace /app/evidently_workspace
+    healthcheck:
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080')" ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  # Monitoring Container (on-demand - runs drift detection)
+  monitor:
+    build: .
+    container_name: churn-monitor
+    depends_on:
+      mlflow:
+        condition: service_healthy
+      evidently-ui:
+        condition: service_started
+    volumes:
+      - ./src:/app/src
+      - ./scripts:/app/scripts
+      - predictions_data:/data/predictions
+      - evidently_data:/app/evidently_workspace
+      - ./reports:/app/reports
+      - mlflow_data:/mlflow
+    environment:
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+      - PREDICTIONS_PATH=/data/predictions
+      - REPORTS_PATH=/app/reports
+      - MODEL_NAME=churn_classifier
+      - EVIDENTLY_WORKSPACE=/app/evidently_workspace
+    command: python -m src.monitoring.drift_report
+    profiles:
+      - monitoring
+
+volumes:
+  mlflow_data:
+    driver: local
+  predictions_data:
+    driver: local
+  evidently_data:
+    driver: local
